@@ -1,4 +1,5 @@
 #include <unordered_set>
+#include <shared_mutex>
 #include <iomanip>
 #include <regex>
 
@@ -7,15 +8,16 @@
 
 #include "utility/Module.hpp"
 #include "utility/Scan.hpp"
+#include "utility/Emulation.hpp"
+#include <bdshemu.h>
 
 #include "sdk/RETypeDB.hpp"
+#include <sdk/GameIdentity.hpp>
 
 #include "Hooks.hpp"
 
 #include "IntegrityCheckBypass.hpp"
-
-template <typename T>
-T get_register_value(safetyhook::Context& context, int reg);
+#include "DisasmUtils.hpp"
 
 struct IntegrityCheckPattern {
     std::string pat{};
@@ -35,60 +37,65 @@ std::optional<std::string> IntegrityCheckBypass::on_initialize() {
     // Patterns for assigning or accessing of the integrity check boolean (RE3)
     // and for jumping past the integrity checks (RE8)
     // In RE8, the integrity checks cause a noticeable stutter as well.
-    std::vector<IntegrityCheckPattern> possible_patterns {
-#ifdef RE3
-        /*
-        cmp     qword ptr [rax+18h], 0
-        cmovz   ecx, r15d
-        mov     cs:bypass_integrity_checks, cl*/
-        // Referenced above "steam_api64.dll"
-        {"48 ? ? 18 00 41 ? ? ? 88 0D ? ? ? ?", 11}, 
-        {"48 ? ? 18 00 0F ? ? 88 0D ? ? ? ? 49 ? ? ? 48", 10},
-#elif defined(RE8)
-        /*
-        These are partially obfuscated and are within protected sections.
-        The ja jumps past the checksum checks which cause very large stutters if they are ran.
-        We'll replace the ja to always jump past the checksum checks.
+    std::vector<IntegrityCheckPattern> possible_patterns{};
 
-        There are various patterns here because the code is obfuscated, there's an element of randomness per update.
-        Lots of random junk code. Some instructions are obfuscated into multiple instructions as well.
-        We're taking a shot in the dark here hoping that the obfuscated code
-        stays generally the same past a game update.
-        */
+    const auto& gi = sdk::GameIdentity::get();
+    if (gi.is_re3()) {
+        possible_patterns = {
+            /*
+            cmp     qword ptr [rax+18h], 0
+            cmovz   ecx, r15d
+            mov     cs:bypass_integrity_checks, cl*/
+            // Referenced above "steam_api64.dll"
+            {"48 ? ? 18 00 41 ? ? ? 88 0D ? ? ? ?", 11}, 
+            {"48 ? ? 18 00 0F ? ? 88 0D ? ? ? ? 49 ? ? ? 48", 10},
+        };
+    } else if (gi.is_re8()) {
+        possible_patterns = {
+            /*
+            These are partially obfuscated and are within protected sections.
+            The ja jumps past the checksum checks which cause very large stutters if they are ran.
+            We'll replace the ja to always jump past the checksum checks.
 
-        /*
-        sub     eax, ecx
-        ja      NO_CHECKSUM_CHECKS1
-        mov     eax, [rsp+whatever]
-        */
-        // app.PlayerCore.onDamage, app.EnemyCore.onDie2 (onDie2 gets called from onDie)
-        {"29 c8 0f 87 ? ? ? ? 8b 84", 2},
+            There are various patterns here because the code is obfuscated, there's an element of randomness per update.
+            Lots of random junk code. Some instructions are obfuscated into multiple instructions as well.
+            We're taking a shot in the dark here hoping that the obfuscated code
+            stays generally the same past a game update.
+            */
 
-        /*
-        sub     eax, ecx
-        ja      NO_CHECKSUM_CHECKS2
-.       xor     eax, eax
-        sub     eax, [rsp+whatever]
-        */
-        // app.PlayerCore.onDamage #2
-        {"29 c8 0f 87 ? ? ? ? 31 C0 2B", 2},
+            /*
+            sub     eax, ecx
+            ja      NO_CHECKSUM_CHECKS1
+            mov     eax, [rsp+whatever]
+            */
+            // app.PlayerCore.onDamage, app.EnemyCore.onDie2 (onDie2 gets called from onDie)
+            {"29 c8 0f 87 ? ? ? ? 8b 84", 2},
 
-        /*
-        mov     eax, [rsp+whatever]
-        sub     eax, ecx
-        ja      NO_CHECKSUM_CHECKS3
-        xor     eax, eax
-        */
-        // app.PlayerCore.onDamage #3, app.EnemyCore.onDie2 #2
-        {"8b 84 ? ? ? ? ? 29 c8 0f 87 ? ? ? ?", 9},
-        /* 
-        There is another one inside of app.GlobalService.msgSceneTransition_afterDeactivate
-        but didn't bother to patch it out. Reason being that it seems to only get called when loading is finished. 
-        Maybe some more investigation is required here?
-        */
-        // The above function names can be found within il2cpp_dump.json, which is dumped with REFramework's "Dump SDK" button in developer mode.
-#endif
-    };
+            /*
+            sub     eax, ecx
+            ja      NO_CHECKSUM_CHECKS2
+.           xor     eax, eax
+            sub     eax, [rsp+whatever]
+            */
+            // app.PlayerCore.onDamage #2
+            {"29 c8 0f 87 ? ? ? ? 31 C0 2B", 2},
+
+            /*
+            mov     eax, [rsp+whatever]
+            sub     eax, ecx
+            ja      NO_CHECKSUM_CHECKS3
+            xor     eax, eax
+            */
+            // app.PlayerCore.onDamage #3, app.EnemyCore.onDie2 #2
+            {"8b 84 ? ? ? ? ? 29 c8 0f 87 ? ? ? ?", 9},
+            /* 
+            There is another one inside of app.GlobalService.msgSceneTransition_afterDeactivate
+            but didn't bother to patch it out. Reason being that it seems to only get called when loading is finished. 
+            Maybe some more investigation is required here?
+            */
+            // The above function names can be found within il2cpp_dump.json, which is dumped with REFramework's "Dump SDK" button in developer mode.
+        };
+    }
 
     std::unordered_set<uintptr_t> already_patched{};
 
@@ -104,59 +111,59 @@ std::optional<std::string> IntegrityCheckBypass::on_initialize() {
             continue;
         }
 
-#if defined(RE3)
-        m_bypass_integrity_checks = (bool*)utility::calculate_absolute(*integrity_check_ref + possible_pattern.offset);
-#elif defined(RE8)
-        ignore_application_entries();
+        if (gi.is_re3()) {
+            m_bypass_integrity_checks = (bool*)utility::calculate_absolute(*integrity_check_ref + possible_pattern.offset);
+        } else if (gi.is_re8()) {
+            ignore_application_entries();
 
-        while (integrity_check_ref) {
-            const auto ja_instruction = *integrity_check_ref + possible_pattern.offset;
+            while (integrity_check_ref) {
+                const auto ja_instruction = *integrity_check_ref + possible_pattern.offset;
 
-            if (already_patched.contains(ja_instruction)) {
-                spdlog::info("IntegrityCheckBypass: ja instruction at 0x{:X} already patched, continuing...", ja_instruction);
-                integrity_check_ref =
-                    utility::scan(*integrity_check_ref + 1, module_end - (*integrity_check_ref + 1), possible_pattern.pat);
-                continue;
+                if (already_patched.contains(ja_instruction)) {
+                    spdlog::info("IntegrityCheckBypass: ja instruction at 0x{:X} already patched, continuing...", ja_instruction);
+                    integrity_check_ref =
+                        utility::scan(*integrity_check_ref + 1, module_end - (*integrity_check_ref + 1), possible_pattern.pat);
+                    continue;
+                }
+
+                // Create a ja->jmp patch for bypassing the integrity check
+                std::vector<uint8_t> patch_bytes{0xE9, 0x00, 0x00, 0x00, 0x00, 0x90};
+
+                // Overwrite the target address with the original ja target. Add 1 byte because the new instruction is smaller.
+                *(uint32_t*)&patch_bytes[1] = *(uint32_t*)(ja_instruction + 2) + 1;
+
+                // Convert the uint8_t patch_bytes to int16_t vector
+                std::vector<int16_t> patch_int16_bytes{};
+
+                for (auto& patch_byte : patch_bytes) {
+                    patch_int16_bytes.push_back(patch_byte);
+                }
+
+                // Log the patch address (ja_instruction) and bytes with spdlog
+                spdlog::info("Patch address: 0x{:X}", ja_instruction);
+
+                // Convert patch_bytes to hex string with stringstream and then log the string with spdlog
+                std::stringstream ss;
+                ss << std::hex << std::setfill('0');
+                for (auto& patch_byte : patch_bytes) {
+                    ss << std::setw(2) << (int)patch_byte << " ";
+                }
+
+                spdlog::info("Patch bytes: {}", ss.str());
+
+                // Patch the bytes
+                m_patches.emplace_back(Patch::create(ja_instruction, patch_int16_bytes));
+                already_patched.emplace(ja_instruction);
+
+                // Search for the next integrity check using the same pattern
+                integrity_check_ref = utility::scan(*integrity_check_ref + 1, module_end - (*integrity_check_ref + 1), possible_pattern.pat);
             }
 
-            // Create a ja->jmp patch for bypassing the integrity check
-            std::vector<uint8_t> patch_bytes{0xE9, 0x00, 0x00, 0x00, 0x00, 0x90};
-
-            // Overwrite the target address with the original ja target. Add 1 byte because the new instruction is smaller.
-            *(uint32_t*)&patch_bytes[1] = *(uint32_t*)(ja_instruction + 2) + 1;
-
-            // Convert the uint8_t patch_bytes to int16_t vector
-            std::vector<int16_t> patch_int16_bytes{};
-
-            for (auto& patch_byte : patch_bytes) {
-                patch_int16_bytes.push_back(patch_byte);
+            // If we didn't find any integrity checks
+            if (m_patches.empty()) {
+                spdlog::info("Could not find any integrity checks to bypass!");
             }
-
-            // Log the patch address (ja_instruction) and bytes with spdlog
-            spdlog::info("Patch address: 0x{:X}", ja_instruction);
-
-            // Convert patch_bytes to hex string with stringstream and then log the string with spdlog
-            std::stringstream ss;
-            ss << std::hex << std::setfill('0');
-            for (auto& patch_byte : patch_bytes) {
-                ss << std::setw(2) << (int)patch_byte << " ";
-            }
-
-            spdlog::info("Patch bytes: {}", ss.str());
-
-            // Patch the bytes
-            m_patches.emplace_back(Patch::create(ja_instruction, patch_int16_bytes));
-            already_patched.emplace(ja_instruction);
-
-            // Search for the next integrity check using the same pattern
-            integrity_check_ref = utility::scan(*integrity_check_ref + 1, module_end - (*integrity_check_ref + 1), possible_pattern.pat);
         }
-
-        // If we didn't find any integrity checks
-        if (m_patches.empty()) {
-            spdlog::info("Could not find any integrity checks to bypass!");
-        }
-#endif
     }
 
     // These may be removed, so don't fail altogether
@@ -164,11 +171,11 @@ std::optional<std::string> IntegrityCheckBypass::on_initialize() {
         return "Failed to find IntegrityCheckBypass pattern";
     }*/
 
-#ifdef RE3
-    spdlog::info("[{:s}]: bypass_integrity_checks: {:x}", get_name().data(), (uintptr_t)m_bypass_integrity_checks);
-#endif
+    if (gi.is_re3()) {
+        spdlog::info("[{:s}]: bypass_integrity_checks: {:x}", get_name().data(), (uintptr_t)m_bypass_integrity_checks);
+    }
 
-#ifdef MHRISE
+    if (gi.is_mhrise()) {
     // this is pretty much what it was like finding this, you just gotta look a little closer!
     const auto very_cool_type = sdk::find_type_definition_by_fqn(0x83f09f47);
     static std::vector<Patch::Ptr> very_cool_patches{};
@@ -244,7 +251,7 @@ std::optional<std::string> IntegrityCheckBypass::on_initialize() {
     } else {
         spdlog::error("[{:s}]: Could not find very_awesome_type!", get_name().data());
     }
-#endif
+    }
 
     s_patch_count_checked = false;
 
@@ -254,35 +261,38 @@ std::optional<std::string> IntegrityCheckBypass::on_initialize() {
 }
 
 void IntegrityCheckBypass::on_frame() {
-#ifdef RE3
-    if (m_bypass_integrity_checks != nullptr) {
-        *m_bypass_integrity_checks = true;
-    }
-#endif
+    const auto& gi = sdk::GameIdentity::get();
 
-#ifdef RE8
-    // These three are responsible for various stutters and
-    // gameplay altering effects e.g. not being able to interact with objects
-    disable_update_timers("app.InteractManager");
-    disable_update_timers("app.EnemyManager");
-    disable_update_timers("app.GUIManager");
-    disable_update_timers("app.HIDManager");
-    disable_update_timers("app.FadeManager");
-#endif
+    re9_heartbeat_bypass();
+
+    if (gi.is_re3()) {
+        if (m_bypass_integrity_checks != nullptr) {
+            *m_bypass_integrity_checks = true;
+        }
+    }
+
+    if (gi.is_re8()) {
+        // These three are responsible for various stutters and
+        // gameplay altering effects e.g. not being able to interact with objects
+        disable_update_timers("app.InteractManager");
+        disable_update_timers("app.EnemyManager");
+        disable_update_timers("app.GUIManager");
+        disable_update_timers("app.HIDManager");
+        disable_update_timers("app.FadeManager");
+    }
 }
 
-#ifdef RE8
 void IntegrityCheckBypass::disable_update_timers(std::string_view name) const {
     // get the singleton correspdonding to the given name
     auto manager = sdk::get_managed_singleton<::REManagedObject>(name);
 
     // If the interact manager is null, we're probably not in the game
-    if (manager == nullptr || manager->info == nullptr || manager->info->classInfo == nullptr) {
+    if (manager == nullptr || manager->info == nullptr || manager->info->get_class_info() == nullptr) {
         return;
     }
 
     // Get the sdk::RETypeDefinition of the manager
-    auto t = utility::re_managed_object::get_type_definition(manager);
+    auto t = manager->get_type_definition();
 
     if (t == nullptr) {
         return;
@@ -315,32 +325,31 @@ void IntegrityCheckBypass::disable_update_timers(std::string_view name) const {
         update_timer_late_enable = false;
     }
 }
-#endif
 
 void IntegrityCheckBypass::ignore_application_entries() {
     Hooks::get()->ignore_application_entry(0x76b8100bec7c12c3);
     Hooks::get()->ignore_application_entry(0x9f63c0fc4eea6626);
 
-#if TDB_VER >= 73
-    Hooks::get()->ignore_application_entry(0x00c0ab9309584734);
-    Hooks::get()->ignore_application_entry(0xa474f1d3a294e6a4);
-#endif
-#if TDB_VER >= 74
-    Hooks::get()->ignore_application_entry(0x00ec4793097cd833);
-    Hooks::get()->ignore_application_entry(0x00d85893096c4c0c);
-#endif
+    const auto& gi = sdk::GameIdentity::get();
+    if (gi.tdb_ver() >= 73) {
+        Hooks::get()->ignore_application_entry(0x00c0ab9309584734);
+        Hooks::get()->ignore_application_entry(0xa474f1d3a294e6a4);
+    }
+    if (gi.tdb_ver() >= 74) {
+        Hooks::get()->ignore_application_entry(0x00ec4793097cd833);
+        Hooks::get()->ignore_application_entry(0x00d85893096c4c0c);
+    }
 }
 
 void IntegrityCheckBypass::immediate_patch_re8() {
     // Apparently patching this in SF6 causes some bugs like chat not showing up and being unable to view replays.
     // Disabling it for now as the game still seems to work fine without it.
-#ifdef SF6 
-    if (true) {
+    const auto& gi = sdk::GameIdentity::get();
+    if (gi.is_sf6()) {
         return;
     }
-#endif
 
-#if TDB_VER < 73
+    if (gi.tdb_ver() < 73) {
     // We have to immediately patch this at startup in RE8 unlike MHRise
     // because the game immediately starts checking the integrity of the executable
     // on the first execution of this callback, unlike MHRise which was delayed.
@@ -443,7 +452,7 @@ void IntegrityCheckBypass::immediate_patch_re8() {
     } else {
         spdlog::error("[IntegrityCheckBypass]: Could not find sussy_result_4!");
     }
-#endif
+    }
 }
 
 void IntegrityCheckBypass::immediate_patch_re4() {
@@ -664,116 +673,15 @@ void IntegrityCheckBypass::patch_version_hook(safetyhook::Context& context) {
     // THEY STORE PATCH VERSION INSIDE SOMEWHERE NOW! And only load until that patch version then dont load no more paks
     spdlog::info("[IntegrityCheckBypass]: patch_version_hook called!");
 
-    uint64_t current_patch_version = 0;
-    switch (s_patch_version_reg_index) {
-        case NDR_RAX: current_patch_version = context.rax; break;
-        case NDR_RCX: current_patch_version = context.rcx; break;
-        case NDR_RDX: current_patch_version = context.rdx; break;
-        case NDR_RBX: current_patch_version = context.rbx; break;
-        case NDR_RSP: current_patch_version = context.rsp; break;
-        case NDR_RBP: current_patch_version = context.rbp; break;
-        case NDR_RSI: current_patch_version = context.rsi; break;
-        case NDR_RDI: current_patch_version = context.rdi; break;
-        case NDR_R8: current_patch_version = context.r8; break;
-        case NDR_R9: current_patch_version = context.r9; break;
-        case NDR_R10: current_patch_version = context.r10; break;
-        case NDR_R11: current_patch_version = context.r11; break;
-        case NDR_R12: current_patch_version = context.r12; break;
-        case NDR_R13: current_patch_version = context.r13; break;
-        case NDR_R14: current_patch_version = context.r14; break;
-        case NDR_R15: current_patch_version = context.r15; break;
-        default: current_patch_version = context.rax; break; // fallback
-    }
+    const auto reg = s_patch_version_reg_index != -1 ? s_patch_version_reg_index : NDR_RAX; // fallback to RAX
+    uint64_t current_patch_version = disasm_utils::get_register_value(context, reg);
 
     // Scan for amount of paks. Get exe directory. To be honest set this to 9999 is okay, but i feel like it might take a long time
     int file_count_result = std::max<int>(scan_patch_files_count(), current_patch_version);
 
-    switch (s_patch_version_reg_index) {
-        case NDR_RAX:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at RAX to {}", context.rax, file_count_result);
-            context.rax = file_count_result;
-            break;
-
-        case NDR_RCX:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at RCX to {}", context.rcx, file_count_result);
-            context.rcx = file_count_result;
-            break;
-
-        case NDR_RDX:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at RDX to {}", context.rdx, file_count_result);
-            context.rdx = file_count_result;
-            break;
-
-        case NDR_RBX:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at RBX to {}", context.rbx, file_count_result);
-            context.rbx = file_count_result;
-            break;
-
-        case NDR_RSP:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at RSP to {}", context.rsp, file_count_result);
-            context.rsp = file_count_result;
-            break;
-
-        case NDR_RBP:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at RBP to {}", context.rbp, file_count_result);
-            context.rbp = file_count_result;
-            break;
-
-        case NDR_RSI:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at RSI to {}", context.rsi, file_count_result);
-            context.rsi = file_count_result;
-            break;
-
-        case NDR_RDI:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at RDI to {}", context.rdi, file_count_result);
-            context.rdi = file_count_result;
-            break;
-
-        case NDR_R8:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at R8 to {}", context.r8, file_count_result);
-            context.r8 = file_count_result;
-            break;
-
-        case NDR_R9:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at R9 to {}", context.r9, file_count_result);
-            context.r9 = file_count_result;
-            break;
-
-        case NDR_R10:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at R10 to {}", context.r10, file_count_result);
-            context.r10 = file_count_result;
-            break;
-
-        case NDR_R11:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at R11 to {}", context.r11, file_count_result);
-            context.r11 = file_count_result;
-            break;
-
-        case NDR_R12:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at R12 to {}", context.r12, file_count_result);
-            context.r12 = file_count_result;
-            break;
-
-        case NDR_R13:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at R13 to {}", context.r13, file_count_result);
-            context.r13 = file_count_result;
-            break;
-
-        case NDR_R14:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at R14 to {}", context.r14, file_count_result);
-            context.r14 = file_count_result;
-            break;
-
-        case NDR_R15:
-            spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at R15 to {}", context.r15, file_count_result);
-            context.r15 = file_count_result;
-            break;
-
-        default:
-            spdlog::info("[IntegrityCheckBypass]: Unknown register, falling back to RAX for patch version: {} (update it to {})", context.rax, file_count_result);
-            context.rax = file_count_result; // fallback to RAX
-            break;
-    }
+    spdlog::info("[IntegrityCheckBypass]: Patch version: {}. Game wont load past this patch version. Setting new patch version at {} to {}",
+        current_patch_version, disasm_utils::register_name(reg), file_count_result);
+    disasm_utils::set_register_value(context, reg, (uint64_t)file_count_result);
 }
 
 void IntegrityCheckBypass::pak_store_flags_hook(safetyhook::Context& context) {
@@ -782,9 +690,9 @@ void IntegrityCheckBypass::pak_store_flags_hook(safetyhook::Context& context) {
     s_pak_flags_value = std::nullopt;
 
     if (s_pak_load_check_insn.Operands[0].Type == ND_OP_REG) {
-        s_pak_flags_value = get_register_value<std::uint8_t>(context, s_pak_load_check_insn.Operands[0].Info.Register.Reg);
+        s_pak_flags_value = disasm_utils::get_register_value<std::uint8_t>(context, s_pak_load_check_insn.Operands[0].Info.Register.Reg);
     } else if (s_pak_load_check_insn.Operands[0].Type == ND_OP_MEM) {
-        auto base_reg_value = get_register_value<uintptr_t>(context, s_pak_load_check_insn.Operands[0].Info.Memory.Base);
+        auto base_reg_value = disasm_utils::get_register_value<uintptr_t>(context, s_pak_load_check_insn.Operands[0].Info.Memory.Base);
         auto displacement = s_pak_load_check_insn.Operands[0].Info.Memory.Disp;
 
         s_pak_flags_value = *(std::uint8_t*)(base_reg_value + displacement);
@@ -829,76 +737,10 @@ void IntegrityCheckBypass::sha3_rsa_code_midhook(safetyhook::Context& context) {
         pak_flags = static_cast<PakFlags>(*s_pak_flags_value);
         spdlog::info("[IntegrityCheckBypass]: Using stored pak flags value: 0x{:X}", *s_pak_flags_value);
     } else {
-        switch (s_sha3_reg_index) {
-            case NDR_RAX:
-                pak_flags = (PakFlags)context.rax;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using RAX for pak_flags");
-                break;
-            case NDR_RCX:
-                pak_flags = (PakFlags)context.rcx;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using RCX for pak_flags");
-                break;
-            case NDR_RDX:
-                pak_flags = (PakFlags)context.rdx;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using RDX for pak_flags");
-                break;
-            case NDR_RBX:
-                pak_flags = (PakFlags)context.rbx;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using RBX for pak_flags");
-                break;
-            case NDR_RSP:
-                pak_flags = (PakFlags)context.rsp;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using RSP for pak_flags");
-                break;
-            case NDR_RBP:
-                pak_flags = (PakFlags)context.rbp;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using RBP for pak_flags");
-                break;
-            case NDR_RSI:
-                pak_flags = (PakFlags)context.rsi;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using RSI for pak_flags");
-                break;
-            case NDR_RDI:
-                pak_flags = (PakFlags)context.rdi;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using RDI for pak_flags");
-                break;
-            case NDR_R8:
-                pak_flags = (PakFlags)context.r8;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using R8 for pak_flags");
-                break;
-            case NDR_R9:
-                pak_flags = (PakFlags)context.r9;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using R9 for pak_flags");
-                break;
-            case NDR_R10:
-                pak_flags = (PakFlags)context.r10;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using R10 for pak_flags");
-                break;
-            case NDR_R11:
-                pak_flags = (PakFlags)context.r11;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using R11 for pak_flags");
-                break;
-            case NDR_R12:
-                pak_flags = (PakFlags)context.r12;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using R12 for pak_flags");
-                break;
-            case NDR_R13:
-                pak_flags = (PakFlags)context.r13;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using R13 for pak_flags");
-                break;
-            case NDR_R14:
-                pak_flags = (PakFlags)context.r14;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using R14 for pak_flags");
-                break;
-            case NDR_R15:
-                pak_flags = (PakFlags)context.r15;
-                SPDLOG_INFO("[IntegrityCheckBypass]: Using R15 for pak_flags");
-                break;
-            default:
-                pak_flags = (PakFlags)context.r8; // fallback to R8
-                SPDLOG_INFO("[IntegrityCheckBypass]: Unknown register, falling back to R8 for pak_flags");
-                break;
-        }
+        pak_flags = s_sha3_reg_index != -1
+            ? disasm_utils::get_register_value<PakFlags>(context, s_sha3_reg_index)
+            : (PakFlags)context.r8; // fallback to R8
+        SPDLOG_INFO("[IntegrityCheckBypass]: Using {} for pak_flags", disasm_utils::register_name(s_sha3_reg_index));
     }
 
     if ((pak_flags & PakFlags::ENCRYPTED) != 0) {
@@ -1020,13 +862,10 @@ void IntegrityCheckBypass::restore_unencrypted_paks() {
 
     spdlog::info("[IntegrityCheckBypass]: Created sha3_rsa_code_midhook!");
 
-#if TDB_VER >= 81
+    const auto& gi = sdk::GameIdentity::get();
+    if (gi.tdb_ver() >= 81) {
     // Find function start may
-    auto pak_load_check_start = utility::scan(game, "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC ? ? ? ? 48 89 CE 48 8B 05 ? ? ? ? 48 31 E0 48 89 84 24 ? ? ? ? 48 8B 81 ? ? ? ? 48 C1 E8 10");
-
-    if (!pak_load_check_start) {
-        pak_load_check_start = utility::find_function_start_unwind(*sha3_code_start);
-    }
+    auto pak_load_check_start = utility::find_function_start_unwind(*pak_load_fn);
 
     if (pak_load_check_start) {
         spdlog::info("[IntegrityCheckBypass]: Found pak_load_check_function @ 0x{:X}, hook!", (uintptr_t)*pak_load_check_start);
@@ -1052,7 +891,7 @@ void IntegrityCheckBypass::restore_unencrypted_paks() {
         }
     }
 
-#if TDB_VER >= 82
+    if (gi.tdb_ver() >= 82) {
     if (!patch_version_start) {
         // Method 2
         const wchar_t *patch_version_string = L"/Environment/Package/PatchVersion:";
@@ -1066,40 +905,82 @@ void IntegrityCheckBypass::restore_unencrypted_paks() {
                 spdlog::info("[IntegrityCheckBypass]: Found reference to re_chunk string at 0x{:X}, assuming this is the start of using patch version", where_compare_str->addr);
                 patch_version_start = where_compare_str->addr;
 
-                auto previous_instructions = utility::get_disassembly_behind(*patch_version_start);
-                
-                // Check if previous instruction is a mov, that should be our register
-                if (!previous_instructions.empty()) {
-#if defined(RE9)
-                    s_patch_version_reg_index = NDR_RDI; // RE9 v1.0.0.0
-                    spdlog::info("[IntegrityCheckBypass]: patch_version_reg_index set to {} based on RE9 knowledge", s_patch_version_reg_index);
-#else
-                    for (auto insn_begin = previous_instructions.rbegin(); insn_begin != previous_instructions.rend(); ++insn_begin) {
-                        auto previous_instruction = *insn_begin;
+                bool found_reg = false;
 
-                        if ((previous_instruction.instrux.Instruction == ND_INS_MOV || previous_instruction.instrux.Instruction == ND_INS_MOVZX) && previous_instruction.instrux.Operands[0].Type == ND_OP_REG) {
-                            s_patch_version_reg_index = previous_instruction.instrux.Operands[0].Info.Register.Reg;
-                            spdlog::info("[IntegrityCheckBypass]: patch_version_reg_index set to {} through fallback method", s_patch_version_reg_index);
+                // No reliable way to detect the patch version register, rather then finding the last loop point of the function
+                auto bounds = utility::determine_function_bounds(*load_patch_func);
+                if (bounds) {
+                    auto blocks = utility::collect_linear_blocks(bounds->start, bounds->end);
+                    for (auto rite = blocks.rbegin(); rite != blocks.rend(); ++rite) {
+                        auto& block = *rite;
 
-                            break;
-                        } else {
-                            spdlog::error("[IntegrityCheckBypass]: Previous instruction is not a MOV or MOVZX with register operand, cannot determine patch_version_reg_index through fallback method!");
+                        auto first_instruction = utility::decode_one((uint8_t*)block.start);
+                        auto second_instruction = first_instruction ? utility::decode_one((uint8_t*)(block.start + first_instruction->Length)) : std::nullopt;
+                        
+                        if (!first_instruction || !second_instruction) {
+                            continue;
+                        }
+
+                        auto total_length = first_instruction->Length + second_instruction->Length;
+                        if (block.start + total_length > block.end) {
+                            continue;
+                        }
+
+                        if (first_instruction->Instruction == ND_INS_INC && second_instruction->Instruction == ND_INS_CMP
+                            && first_instruction->Operands[0].Type == ND_OP_REG && second_instruction->Operands[0].Type == ND_OP_REG
+                            && second_instruction->Operands[1].Type == ND_OP_REG) {
+                            // Iterate further to confirm a branch exists
+                            auto next_instruction = utility::decode_one((uint8_t*)(block.start + total_length));
+                            bool branch_found = false;
+
+                            while (next_instruction) {
+                                if (next_instruction->BranchInfo.IsBranch && next_instruction->BranchInfo.IsConditional) {
+                                    branch_found = true;
+                                    break;
+                                }
+                                total_length += next_instruction->Length;
+                                if (block.start + total_length > block.end) {
+                                    break;
+                                }
+                                next_instruction = utility::decode_one((uint8_t*)(block.start + total_length));
+                            }
+
+                            if (branch_found) {
+                                spdlog::info("[IntegrityCheckBypass]: Found loop at 0x{:X}, assuming patch version check loops back here", block.start);
+
+                                // Get the register being compared in the CMP instruction
+                                auto inc_register = first_instruction->Operands[0].Info.Register.Reg;
+                                auto cmp_op0_register = second_instruction->Operands[0].Info.Register.Reg;
+                                auto cmp_op1_register = second_instruction->Operands[1].Info.Register.Reg;
+
+                                if (inc_register == cmp_op0_register) {
+                                    s_patch_version_reg_index = cmp_op1_register;
+                                } else {
+                                    s_patch_version_reg_index = cmp_op0_register;
+                                }
+
+                                spdlog::info("[IntegrityCheckBypass]: patch_version_reg_index set to {} (fallback method)", s_patch_version_reg_index);
+
+                                found_reg = true;
+                                break;
+                            }
                         }
                     }
-#endif
-                } else {
-                    spdlog::error("[IntegrityCheckBypass]: Could not find previous instructions for patch_version_reg_index fallback method!");
+                }
+
+                if (!found_reg) {
+                    spdlog::error("[IntegrityCheckBypass]: Could not determine patch_version_reg_index through fallback method either!");
                 }
             }
         }
     }
-#endif
+    }
 
     if (patch_version_start) {
         spdlog::info("[IntegrityCheckBypass]: Created patch_version_hook to 0x{:X}, hook!", (uintptr_t)*patch_version_start);
         s_patch_version_hook = safetyhook::create_mid((void*)*patch_version_start, &IntegrityCheckBypass::patch_version_hook);
     }
-#endif
+    }
 
     auto previous_instructions = utility::get_disassembly_behind(*s_sha3_code_end);
     auto previous_instructions_start = utility::get_disassembly_behind(*sha3_code_start);
@@ -1164,7 +1045,7 @@ void IntegrityCheckBypass::restore_unencrypted_paks() {
         if (s_sha3_reg_index == -1) {
             spdlog::error("[IntegrityCheckBypass]: Could not determine sha3_reg_index!");
 
-#if TDB_VER >= 83
+            if (gi.tdb_ver() >= 83) {
             // A safe way is to store the flags value by ourself, because sometimes the compiled code stores it in stack only
             spdlog::info("[IntegrityCheckBypass]: Attempting to do a safe fallback to get the pak_flags");
             
@@ -1182,7 +1063,7 @@ void IntegrityCheckBypass::restore_unencrypted_paks() {
                     }
                 }
             }
-#endif
+            }
         }
     }
 }
@@ -1262,12 +1143,13 @@ void IntegrityCheckBypass::immediate_patch_dd2() {
     const auto game_size = utility::get_module_size(game).value_or(0);
     const auto game_end = (uintptr_t)game + game_size;
 
-#if TDB_VER >= 74
+    const auto& gi = sdk::GameIdentity::get();
+    if (gi.tdb_ver() >= 74) {
     init_anti_debug_watcher();
 
     // TODO: Check if full release of Pragmata needs this
     // right now it freezes the game
-#if defined(MHWILDS)
+    if (gi.is_mhwilds()) {
     const auto query_performance_frequency = &QueryPerformanceFrequency;
     const auto query_performance_counter = &QueryPerformanceCounter;
 
@@ -1338,7 +1220,7 @@ void IntegrityCheckBypass::immediate_patch_dd2() {
             spdlog::error("[IntegrityCheckBypass]: Could not find QueryPerformanceFrequency/Counter imports!");
         }
     }
-#endif
+    }
 
     if (const auto create_blas_fn = utility::find_function_from_string_ref(game, "createBLAS"); create_blas_fn.has_value()) {
         const auto create_blas_fn_unwind = utility::find_function_start_unwind(*create_blas_fn);
@@ -1380,10 +1262,10 @@ void IntegrityCheckBypass::immediate_patch_dd2() {
         sus_constant_patches.emplace_back(Patch::create(*ref + 2, { 0xEF, 0xBE, 0x37, 0x13 }, true));
     }
 
-    spdlog::info("[IntegrityCheckBypass]: Patched {} sus_constants!", sus_constant_patches.size());
+    spdlog::info("[IntegrityCheckBypass]: Patched {} sus_constants! (DD2+ variant)", sus_constant_patches.size());
 
     restore_unencrypted_paks();
-#endif
+    }
 
     const auto conditional_jmp_block = utility::scan(game, "41 8B ? ? 78 83 ? 07 ? ? 75 ?");
 
@@ -1466,10 +1348,19 @@ static SafetyHookInline g_submit_hook{};
 
 static void log_submit_descriptor_once(int64_t descriptor, uintptr_t first_entry, uintptr_t func_ptr) {
     static std::unordered_set<int64_t> seen_descriptors{};
-    static std::mutex seen_descriptors_mutex{};
+    static std::shared_mutex seen_descriptors_mutex{};
 
     try {
-        std::lock_guard<std::mutex> lock{seen_descriptors_mutex};
+        // Fast path: check under shared lock (most calls hit this)
+        {
+            std::shared_lock lock{seen_descriptors_mutex};
+            if (seen_descriptors.contains(descriptor)) {
+                return;
+            }
+        }
+
+        // Slow path: take exclusive lock to insert
+        std::unique_lock lock{seen_descriptors_mutex};
         if (seen_descriptors.emplace(descriptor).second) {
             SPDLOG_INFO("[IntegrityCheckBypass]: First time seeing descriptor 0x{:X}, Entry: 0x{:X}, Func Ptr: 0x{:X}", descriptor, first_entry, func_ptr);
         }
@@ -1482,27 +1373,9 @@ static std::unordered_map<int64_t, uintptr_t>& get_submit_descriptor_original_fu
     return original_func_ptrs;
 }
 
-static std::mutex& get_submit_descriptor_original_func_ptrs_mutex() {
-    static std::mutex original_func_ptrs_mutex{};
+static std::shared_mutex& get_submit_descriptor_original_func_ptrs_mutex() {
+    static std::shared_mutex original_func_ptrs_mutex{};
     return original_func_ptrs_mutex;
-}
-
-static void remember_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t func_ptr) {
-    if (descriptor == 0 || func_ptr == 0) {
-        return;
-    }
-
-    try {
-        std::lock_guard<std::mutex> lock{get_submit_descriptor_original_func_ptrs_mutex()};
-        auto& original_func_ptrs = get_submit_descriptor_original_func_ptrs();
-        /*auto it = original_func_ptrs.find(descriptor);
-        if (it == original_func_ptrs.end()) {
-            original_func_ptrs.emplace(descriptor, func_ptr);
-        }*/
-
-        original_func_ptrs[descriptor] = func_ptr; // always update to the most recent func ptr.
-    } catch (...) {
-    }
 }
 
 static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
@@ -1511,7 +1384,7 @@ static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
     }
 
     try {
-        std::lock_guard<std::mutex> lock{get_submit_descriptor_original_func_ptrs_mutex()};
+        std::shared_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
         auto& original_func_ptrs = get_submit_descriptor_original_func_ptrs();
         auto it = original_func_ptrs.find(descriptor);
         if (it != original_func_ptrs.end()) {
@@ -1521,6 +1394,22 @@ static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
     }
 
     return 0;
+}
+
+static void remember_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t func_ptr) {
+    if (descriptor == 0 || func_ptr == 0) {
+        return;
+    }
+
+    try {
+        if (get_submit_descriptor_original_func_ptr(descriptor) == func_ptr) {
+            return; // Only incur cost of a shared mutex.
+        }
+
+        std::unique_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
+        get_submit_descriptor_original_func_ptrs()[descriptor] = func_ptr;
+    } catch (...) {
+    }
 }
 
 uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t descriptor, int priority, uint32_t max_workers) {
@@ -1570,9 +1459,18 @@ uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t d
 // Harmless replacement - just returns
 static void __fastcall noop_job(int64_t, int64_t) {}
 
+template<int reg>
 void validate_job_func(SafetyHookContext& ctx) {
     auto func_ptr = ctx.rax;
     if (!func_ptr) {
+        return;
+    }
+
+    // inline isbadreadptr recreation so we don't call out into kernel32
+    __try {
+        volatile uint64_t dummy = *(volatile uint64_t*)func_ptr;
+        (void)dummy;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
 
@@ -1580,22 +1478,22 @@ void validate_job_func(SafetyHookContext& ctx) {
         // UD2
         if (*reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
             // if we already have a cached original, restore it to prevent crashes.
-            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(ctx.rdx);
+            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg));
             if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
                 ctx.rax = original_func_ptr;
-                *(uintptr_t*)(ctx.rdx + 8) = original_func_ptr; // restore the func ptr in the descriptor as well.
-                SPDLOG_INFO("[IntegrityCheckBypass]: Restored descriptor 0x{:X} func pointer to 0x{:X} in job func validation (was 0x{:X})", ctx.rdx, original_func_ptr, func_ptr);
+                *(uintptr_t*)(disasm_utils::get_register_value(ctx, reg) + 8) = original_func_ptr; // restore the func ptr in the descriptor as well.
+                SPDLOG_INFO("[IntegrityCheckBypass]: Restored descriptor 0x{:X} func pointer to 0x{:X} in job func validation (was 0x{:X})", disasm_utils::get_register_value(ctx, reg), original_func_ptr, func_ptr);
             } else {
                 ctx.rax = reinterpret_cast<uintptr_t>(&noop_job);
                 //SPDLOG_INFO("[IntegrityCheckBypass]: Caught integrity check job submission at call site, skipping! FuncPtr: 0x{:X}", func_ptr);
             }
         } else {
             // also cache the original here for later.
-            remember_submit_descriptor_original_func_ptr(ctx.rdx, func_ptr);
+            remember_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg), func_ptr);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ctx.rax = reinterpret_cast<uintptr_t>(&noop_job);
-        //SPDLOG_WARN("[IntegrityCheckBypass]: Exception caught while validating job function pointer. FuncPtr: 0x{:X}", func_ptr);
+        SPDLOG_WARN("[IntegrityCheckBypass]: Exception caught while validating job function pointer. FuncPtr: 0x{:X}", func_ptr);
     }
 }
 
@@ -1619,6 +1517,8 @@ void IntegrityCheckBypass::immediate_patch_re9() {
         sus_constant_patches2.emplace_back(Patch::create(*ref, { 0xEF, 0xBE, 0x37, 0x13 }, true));
     }
 
+    spdlog::info("[IntegrityCheckBypass]: Patched {} sus_constants! (RE9+)", sus_constant_patches2.size());
+
     // This is hidden within RenderTaskEnd. RenderTaskEnd is interleaved with legitimate game code and integrity checks. Entire function is obfuscated.
     // What they are doing is finding UD2 gadgets (even in the middle of instructions) around the game and replace random thread scheduler jobs
     // with pointers to the found UD2 function/gadget.
@@ -1628,10 +1528,12 @@ void IntegrityCheckBypass::immediate_patch_re9() {
     // Invariant that works through obfuscation. They don't obfuscate the epilogue of the block above the slow path conditional.
     // The xor rcx,rsp + call __security_check_cookie + vmovaps xmm6 sequence is compiler-generated and stable.
     // In new builds there was a sub rbp, rbp randomly inserted after the vmovaps, so we added a wildcard functionality to the signature scan to allow some instructions in between.
+    
     const auto function_epilogue_sig = "48 31 E1 E8 ? ? ? ? *[5] C5 F8 28 B4 24 D0 01 00 00 *[5] 48 81 C4 E8 01 00 00";
     std::optional<uintptr_t> result{};
     size_t nop_size{};
 
+    if (sdk::GameIdentity::get().is_re9()) {
     for (auto ref = utility::scan(game, function_epilogue_sig);
             ref.has_value();
             ref = utility::scan(*ref + 1, (game_end - (*ref + 1)) - 0x1000, function_epilogue_sig))
@@ -1652,6 +1554,7 @@ void IntegrityCheckBypass::immediate_patch_re9() {
         });
 
         if (pop_count > 2) {
+            spdlog::info("Skipping candidate at 0x{:X} due to high pop count: {}", *ref, pop_count);
             continue;
         }
 
@@ -1721,9 +1624,100 @@ void IntegrityCheckBypass::immediate_patch_re9() {
             break;
         }
     }
+    }
+
+    // Fallback: UD2 writer anchor approach (works for MHSTORIES3 and other games where the
+    // epilogue signature above doesn't match). The UD2 writer instruction 'mov [rax+rcx+8], rdx'
+    // (48 89 ? 08 08) is unique or near-unique in the anti-tamper section. Searching backwards from it
+    // for the SETcc + dispatch table load pattern finds the discriminator reliably.
+#if 0
+    if (!result) {
+        spdlog::info("[IntegrityCheckBypass]: Epilogue scan failed, trying UD2 writer anchor approach...");
+
+        for (auto ud2_ref = utility::scan(game, "48 89 ? 08 08");
+             ud2_ref.has_value() && !result;
+             ud2_ref = utility::scan(*ud2_ref + 1, (game_end - (*ud2_ref + 1)) - 0x1000, "48 89 ? 08 08"))
+        {
+            // Filter: the real UD2 writer uses SIB addressing: mov [base+index+disp8], reg.
+            // ModR/M byte (offset +2) must have rm=100 (SIB follows) and mod=01 (8-bit disp).
+            // False positives like mov [rdi+0x808],rax have rm=111 and mod=10 (32-bit disp).
+            const uint8_t modrm = *reinterpret_cast<const uint8_t*>(*ud2_ref + 2);
+            if ((modrm & 0xC7) != 0x44) { // mod=01, rm=100 -> SIB + disp8
+                continue;
+            }
+
+            // Search backwards from the UD2 writer for the dispatch pattern:
+            // [REX?] 0F 9x {ModR/M mod=11} [REX.W] 8B {ModR/M rm=100(SIB)} {SIB scale=8}
+            // The SETcc sets an index (0 or 1), the MOV loads from a 2-entry dispatch table.
+            const auto search_start = (*ud2_ref > 0x2000) ? (*ud2_ref - 0x2000) : (uintptr_t)game;
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(search_start);
+            const size_t search_len = *ud2_ref - search_start;
+
+            for (size_t i = 0; i < search_len; i++) {
+                // Check for 0F 9x with the byte after having mod=11 (>= 0xC0)
+                size_t setcc_off = 0;
+                size_t setcc_len = 0;
+
+                // Pattern A: no REX prefix on SETcc -> 0F 9? {mod=11}
+                if (base[i] == 0x0F && (base[i+1] & 0xF0) == 0x90 && (base[i+2] & 0xC0) == 0xC0) {
+                    setcc_off = i;
+                    setcc_len = 3;
+                }
+                // Pattern B: REX prefix (40-4F) before SETcc -> 4? 0F 9? {mod=11}
+                else if ((base[i] & 0xF0) == 0x40 && base[i+1] == 0x0F && (base[i+2] & 0xF0) == 0x90 && (base[i+3] & 0xC0) == 0xC0) {
+                    setcc_off = i;
+                    setcc_len = 4;
+                }
+                else {
+                    continue;
+                }
+
+                // Now check if a MOV with SIB scale=8 follows within the next few bytes
+                // (there may be 0-2 intervening bytes between the SETcc and the MOV).
+                size_t dispatch_mov_end = 0;
+                bool found_dispatch = false;
+                for (size_t j = setcc_off + setcc_len; j < setcc_off + setcc_len + 4 && j + 3 < search_len; j++) {
+                    // REX.W prefix (48-4F) followed by 8B (MOV), ModR/M with rm=100 (SIB), SIB with scale=8
+                    if ((base[j] & 0xF0) == 0x40 && base[j+1] == 0x8B && (base[j+2] & 0x07) == 0x04 && (base[j+3] & 0xC0) == 0xC0) {
+                        found_dispatch = true;
+                        dispatch_mov_end = j + 4; // byte after the 4-byte MOV+SIB
+                        break;
+                    }
+                }
+
+                if (!found_dispatch) {
+                    continue;
+                }
+
+                // Final verification: this must be a anti-tamper dispatch block, not normal game code.
+                // anti-tamper dispatches always end with 'xchg [rsp], rXX; ret' (obfuscated indirect jmp).
+                // Compilers never emit this pattern. Search forward from the dispatch MOV for:
+                //   [REX?] 87 {ModR/M: mod=00, rm=100(SIB)} 24(SIB=[rsp]) C3(ret)
+                bool has_xchg_ret = false;
+                for (size_t k = dispatch_mov_end; k + 4 < search_len && k < dispatch_mov_end + 30; k++) {
+                    size_t xo = k;
+                    if ((base[xo] & 0xF0) == 0x40) xo++; // skip optional REX
+                    if (xo + 3 < search_len &&
+                        base[xo] == 0x87 && (base[xo+1] & 0xC7) == 0x04 && base[xo+2] == 0x24 && base[xo+3] == 0xC3) {
+                        has_xchg_ret = true;
+                        break;
+                    }
+                }
+
+                if (has_xchg_ret) {
+                    result = search_start + setcc_off;
+                    nop_size = setcc_len;
+                    spdlog::info("[IntegrityCheckBypass]: Found SETcc dispatch via UD2 writer anchor @ 0x{:X} ({}B), UD2 writer @ 0x{:X}",
+                        *result, nop_size, *ud2_ref);
+                    break;
+                }
+            }
+        }
+    }
+#endif
 
     if (result) {
-        spdlog::info("[IntegrityCheckBypass]: Found slow path discriminator in RE9 @ 0x{:X} ({}B), patching...", *result, nop_size);
+        spdlog::info("[IntegrityCheckBypass]: Found slow path discriminator @ 0x{:X} ({}B), patching...", *result, nop_size);
         // NOP the conditional. This forces the dispatch index to its default (clean) value:
         // - For SETcc: the target register keeps its restored value (0) from the surrounding obfuscation,
         //   so the dispatch table always selects index 0 (the clean path).
@@ -1732,17 +1726,24 @@ void IntegrityCheckBypass::immediate_patch_re9() {
         std::vector<int16_t> nops{};
         nops.resize(nop_size, 0x90);
         static auto patch = Patch::create(*result, nops, true);
-        spdlog::info("[IntegrityCheckBypass]: Patched slow path discriminator in RE9!");
-    } else {
-        spdlog::error("[IntegrityCheckBypass]: Could not find conditional move instruction for thread scheduler corruptor in RE9!");
+        spdlog::info("[IntegrityCheckBypass]: Patched slow path discriminator!");
+    }
+    
+    // Hook this anyways as a backup plan.
+    {
+        if (!result) {
+            spdlog::error("[IntegrityCheckBypass]: Could not find conditional move instruction for thread scheduler corruptor in RE9!");
+            spdlog::error("[IntegrityCheckBypass]: Could not find thread scheduler corruptor in RE9!");
+        }
 
-        spdlog::error("[IntegrityCheckBypass]: Could not find thread scheduler corruptor in RE9!");
         spdlog::warn("[IntegrityCheckBypass]: Attempting to hook JobQueue::SubmitDescriptor as a fallback for RE9. This may cause lag during integrity check jobs, but it should prevent crashes.");
 
         // Temporary workarounds for when none of that can be found
         // Temporarily needed on EGS and Japanese copies where obfuscation is different.
         // game will still lag but function with these.
-        auto ref = utility::scan(game, "41 B9 FF FF FF FF E8 ? ? ? ? 48 89 BE");
+
+        // This one is unnecessary and seems to be more unstable than mid-hooking the job callsites.
+        /*auto ref = utility::scan(game, "41 B9 FF FF FF FF E8 ? ? ? ? 48 89 BE");
         auto fn = ref ? utility::calculate_absolute(*ref + 7) : std::optional<uintptr_t>{};
 
         if (fn) {
@@ -1752,16 +1753,87 @@ void IntegrityCheckBypass::immediate_patch_re9() {
             );
 
             spdlog::info("[IntegrityCheckBypass]: Hooked JobQueue::SubmitDescriptor in RE9 @ 0x{:X}!", *fn);
-        }
+        }*/
 
         static std::vector<SafetyHookMid> callsites{};
+        const auto candidate_pats = std::vector<std::string>{
+            "? 8b ? 08 ? 8b ? 10 ? 8b ? 18 48 85 c9 0f 84 ? ? ? ? ff d0", // observed in RE9 PC, MHSTORIES 3
+            "? 8b ? 08 ? 8b ? 10 ? 8b ? 18 48 85 c9 74 ? ff d0", // Rare path sometimes taken. seen in both.
+        };
 
-        for (auto ref = utility::scan(utility::get_executable(), "48 8b 42 08 48 8b 4a 10 48 8b 52 18 48 85 c9 0f 84 ? ? ? ? ff d0"); 
-            ref; 
-            ref = utility::scan((*ref + 1), game_end - (*ref + 1), "48 8b 42 08 48 8b 4a 10 48 8b 52 18 48 85 c9 0f 84 ? ? ? ? ff d0")) 
-        {
-            callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), validate_job_func));
-            spdlog::info("[IntegrityCheckBypass]: Hooked call site at 0x{:X}", *ref);
+        for (const auto& pat : candidate_pats) {
+            for (auto ref = utility::scan(utility::get_executable(), pat); 
+                ref; 
+                ref = utility::scan((*ref + 1), game_end - (*ref + 1), pat)) 
+            {
+                const auto dec = utility::decode_one((uint8_t*)(*ref));
+                int reg = NDR_RDX; // default to rdx, which is the most common register used for the job descriptor pointer in observed patterns
+                if (dec && dec->OperandsCount >= 2 && dec->Operands[1].Type == ND_OP_MEM) {
+                    // determine register being used in right hand side (mem)
+                    reg = dec->Operands[1].Info.Memory.Base;
+                    spdlog::info("[IntegrityCheckBypass]: Found candidate call site for job submission with integrity check in RE9 @ 0x{:X}, using register {} for descriptor", *ref, reg);
+                } else {
+                    spdlog::warn("[IntegrityCheckBypass]: Found candidate call site for job submission with integrity check in RE9 @ 0x{:X}, but failed to decode register used for descriptor, defaulting to rdx", *ref);
+                }
+
+                switch (reg)
+                {
+                case NDR_RAX:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RAX>));
+                    break;
+                case NDR_RCX:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RCX>));
+                    break;
+                case NDR_RDX:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RDX>));
+                    break;
+                case NDR_RBX:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RBX>));
+                    break;
+                case NDR_RSP:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RSP>));
+                    break;
+                case NDR_RBP:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RBP>));
+                    break;
+                case NDR_RSI:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RSI>));
+                    break;
+                case NDR_RDI:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RDI>));
+                    break;
+                case NDR_R8:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_R8>));
+                    break;
+                case NDR_R9:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_R9>));
+                    break;
+                case NDR_R10:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_R10>));
+                    break;
+                case NDR_R11:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_R11>));
+                    break;
+                case NDR_R12:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_R12>));
+                    break;
+                case NDR_R13:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_R13>));
+                    break;
+                case NDR_R14:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_R14>));
+                    break;
+                case NDR_R15:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_R15>));
+                    break;
+                default:
+                    callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), &validate_job_func<NDR_RDX>));
+                    break;
+                };
+
+                //callsites.emplace_back(safetyhook::create_mid((void*)(*ref + 4), validate_job_func
+                spdlog::info("[IntegrityCheckBypass]: Hooked call site at 0x{:X}", *ref);
+            }
         }
     }
 
@@ -1835,37 +1907,80 @@ void IntegrityCheckBypass::immediate_patch_re9() {
             static auto allocated_memory = VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             memcpy(allocated_memory, (void*)GetModuleHandleA(nullptr), 0x1000);
 
-            constexpr size_t pattern_byte_size = 10; // "4C 89 ? 24 40 00 00 00 41 ?"
-            const auto patch_addr = *ref + pattern_byte_size;
+            size_t pattern_byte_size = 0; // "4C 89 ? 24 40 00 00 00 41 ?"
+            const auto patch_addr = *ref + 10;
+
+            size_t reg = 0;
+            bool found_register = false;
+
+            // Emulate past this point and watch for when a register turns into the imagebase (0x140000000 in RE9).
+            // This is the register we need to patch with our allocated memory.
+            // It also lets us know how many bytes we actually need to NOP.
+            // If we DON'T find it, we don't need to mindlessly patch this.
+            // This only needs to be patched in the rare case someone actually modifies the PE header.
+            utility::emulate(game, patch_addr, 15, [&](utility::ShemuContextExtended ctx) -> utility::ExhaustionResult {
+                pattern_byte_size += ctx.ctx->ctx->Instruction.Length;
+
+                // now check ALL THE REGISTERS.
+                const auto regs = (uint64_t*)&ctx.ctx->ctx->Registers;
+                for (size_t i = NDR_RAX; i <= NDR_R15; i++) {
+                    if (regs[i] == (uintptr_t)game) {
+                        spdlog::info("[IntegrityCheckBypass]: Found register containing image base: {}, at instruction 0x{:X}!", i, patch_addr + pattern_byte_size);
+                        reg = i;
+                        found_register = true;
+                        return utility::ExhaustionResult::BREAK;
+                    }
+                }
+
+                // Disallow memory writes so we don't break game state.
+                if (ctx.next.writes_to_memory) {
+                    return utility::ExhaustionResult::STEP_OVER; // yeet. swag. dab. no scope. big chungus.
+                }
+
+                // step over calls we don't care.
+                if (ctx.next.ix.Category == ND_CAT_CALL) {
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
+
+                return utility::ExhaustionResult::CONTINUE;
+            });
 
             // Decode the instruction at patch_addr to get the destination register
-            const auto first_ix = utility::decode_one((uint8_t*)patch_addr);
+            /*const auto first_ix = utility::decode_one((uint8_t*)patch_addr);
             const auto reg = first_ix->Operands[0].Info.Register.Reg;
             const auto first_ix_len = first_ix->Length;
 
             // Decode the next instruction to know how many bytes to NOP
             const auto second_ix = utility::decode_one((uint8_t*)(patch_addr + first_ix_len));
-            const auto second_ix_len = second_ix->Length;
+            const auto second_ix_len = second_ix->Length;*/
 
             // Build movabs reg, allocated_memory using asmjit
-            using namespace asmjit;
-            using namespace asmjit::x86;
 
-            CodeHolder code{};
-            code.init(Environment::host());
-            Assembler a{&code};
+            if (found_register) {
+                using namespace asmjit;
+                using namespace asmjit::x86;
 
-            a.movabs(gpq(reg), (uintptr_t)allocated_memory);
+                CodeHolder code{};
+                code.init(Environment::host());
+                Assembler a{&code};
 
-            const auto& buf = code.textSection()->buffer();
-            const auto total_size = first_ix_len + second_ix_len;
-            std::vector<uint8_t> raw(total_size, 0x90);
-            memcpy(raw.data(), buf.data(), buf.size());
+                a.movabs(gpq(reg), (uintptr_t)allocated_memory);
 
-            std::vector<int16_t> patch_bytes(raw.begin(), raw.end());
-            static auto pe_header_patch = Patch::create(patch_addr, patch_bytes, true);
-            spdlog::info("[IntegrityCheckBypass]: Patched PE header integrity check with movabs to 0x{:X} (reg: {})", (uintptr_t)allocated_memory, reg);
-            patched_pe_header_check = true;
+                const auto& buf = code.textSection()->buffer();
+                //const auto total_size = first_ix_len + second_ix_len;
+                std::vector<uint8_t> raw(pattern_byte_size, 0x90);
+                memcpy(raw.data(), buf.data(), buf.size());
+
+                std::vector<int16_t> patch_bytes(raw.begin(), raw.end());
+                static auto pe_header_patch = Patch::create(patch_addr, patch_bytes, true);
+
+
+                spdlog::info("[IntegrityCheckBypass]: Patched PE header integrity check with movabs to 0x{:X} (reg: {})", (uintptr_t)allocated_memory, reg);
+                patched_pe_header_check = true;
+            } else {
+                spdlog::error("[IntegrityCheckBypass]: Could not find register containing image base for PE header integrity check!");
+            }
+
             break;
         }
     }
@@ -1873,6 +1988,125 @@ void IntegrityCheckBypass::immediate_patch_re9() {
     if (!patched_pe_header_check) {
         spdlog::error("[IntegrityCheckBypass]: Could not find PE header integrity check!");
     }
+}
+
+void IntegrityCheckBypass::re9_heartbeat_bypass() {
+    // let me explain what's happening here.
+    // because the obfuscation has been randomized around the areas we've been patching so far (immediate_patch_re9, see commented out code)
+    // I had become a bit fed up with manually fixing broken anti-tamper bypasses every update.
+    // So I wrote an emulator that executed the RenderTaskEnd path (which contains anti-tamper code, especially the penalty code)
+    // During my analysis of the trace, I found the conditional that decided between the penalty or the clean path.
+    // So instead of patching that, I wanted to figure out WHAT caused that conditional to evaluate to "tampered" in the first place.
+    // I found that, inside of a bunch of horrible obfuscated code, it was evaluating some value inside the renderer.
+    // In this case it almost looked like the frame count.
+    // I analyzed the memory region near this frame count and noticed 6 other values very close in value to the frame count, and they were all being updated
+    // every 500ms or so to the actual frame count.
+    // I noticed that when any of these frame counts were set to 0, the penalty path triggered and the game lagged to hell or crashed.
+    // I then noticed that making these values equal to the frame count always made the clean path trigger, even if the integrity checks were triggered.
+    // No patching necessary!
+    if (sdk::GameIdentity::get().tdb_ver() < 82) {
+        return;
+    }
+    static auto renderer_t = sdk::find_type_definition("via.render.Renderer");
+    static auto get_RenderFrame = renderer_t != nullptr ? renderer_t->get_method("get_RenderFrame") : nullptr;
+    auto renderer = sdk::get_native_singleton("via.render.Renderer");
+
+    if (renderer != nullptr && renderer_t != nullptr && get_RenderFrame != nullptr) {
+        static uint32_t* heartbeat_offset_start{nullptr};
+        static std::vector<uintptr_t> candidates{};
+        static uint32_t last_scan_frame = 0;
+        static int confirmation_count = 0;
+        static constexpr int CONFIRMATIONS_NEEDED = 3;
+        static constexpr int32_t MAX_DISTANCE = 1000;
+        static constexpr size_t HEARTBEAT_COUNT = 6;
+
+        const auto frame_count = get_RenderFrame->call<uint32_t>(); // static func
+        const auto renderer_addr = (uintptr_t)renderer;
+
+        if (heartbeat_offset_start != nullptr) {
+            // Confirmed, sync heartbeats to frame counter every frame
+            for (size_t i = 0; i < HEARTBEAT_COUNT; i++) {
+                heartbeat_offset_start[i] = frame_count;
+            }
+        } else if (frame_count > 100 && frame_count != last_scan_frame) {
+            // Debug for RE9 (known to be at 0x3328)
+#if 0
+            for (size_t i = 0; i < HEARTBEAT_COUNT; i++) {
+                auto val = *(uint32_t*)(renderer_addr + 0x3328 + i * 4);
+                spdlog::info("[IntegrityCheckBypass] Heartbeat candidate {}: {} (diff: {}), actual: {}", i, val, frame_count - val, frame_count);
+            }
+#endif
+
+            last_scan_frame = frame_count;
+
+            // Two detection modes for the heartbeat cluster:
+            // Normal: sentinel(1), 6 valid heartbeats, sentinel(0)
+            // Early:  sentinel(1), 0 (heartbeat not yet written), 5 valid, sentinel(0)
+            // In RE9, heartbeat[0] doesn't get its first write until ~frame 930.
+            // The anti-tamper starts corrupting job pointers well before that.
+            std::vector<uintptr_t> this_frame{};
+            for (size_t i = 0x2000; i + HEARTBEAT_COUNT * 4 <= 0x4000; i += sizeof(uint32_t)) {
+                try {
+                    auto* ints = reinterpret_cast<uint32_t*>(renderer_addr + i);
+                    if (ints[-1] != 1) {
+                        continue; // sentinel before cluster must be 1
+                    }
+                    if (ints[HEARTBEAT_COUNT] != 0) {
+                        continue; // sentinel after cluster must be 0
+                    }
+
+                    // Check if all 6 are valid heartbeats
+                    bool all_valid = true;
+                    // Check if ints[0] == 0 (unwritten) and ints[1..5] are valid
+                    bool early_detect = (ints[0] == 0);
+
+                    for (size_t j = 0; j < HEARTBEAT_COUNT; j++) {
+                        auto val = ints[j];
+                        bool in_range = val > 0 && val <= frame_count && (frame_count - val) < (uint32_t)MAX_DISTANCE;
+                        if (!in_range) {
+                            all_valid = false;
+                        }
+                        // For early detect: ints[1..5] must all be in range
+                        if (j > 0 && !in_range) {
+                            early_detect = false;
+                        }
+                    }
+
+                    if (all_valid || early_detect) {
+                        this_frame.push_back(renderer_addr + i);
+                    }
+                } catch (...) {}
+            }
+
+            if (candidates.empty()) {
+                // First scan, seed candidates
+                candidates = std::move(this_frame);
+                confirmation_count = 1;
+            } else {
+                // Intersect with previous candidates, only keep offsets
+                // that match across multiple frames
+                std::vector<uintptr_t> intersection{};
+                for (auto addr : candidates) {
+                    if (std::find(this_frame.begin(), this_frame.end(), addr) != this_frame.end()) {
+                        intersection.push_back(addr);
+                    }
+                }
+                candidates = std::move(intersection);
+                confirmation_count++;
+
+                if (candidates.size() == 1 && confirmation_count >= CONFIRMATIONS_NEEDED) {
+                    heartbeat_offset_start = (uint32_t*)candidates[0];
+                    spdlog::info("[IntegrityCheckBypass] Found heartbeat cluster at renderer+0x{:X} after {} confirmations at frame count {}, syncing it to frame count every frame now",
+                        (uintptr_t)heartbeat_offset_start - renderer_addr, confirmation_count, frame_count);
+                } else if (candidates.empty()) {
+                    // Lost all candidates, restart
+                    confirmation_count = 0;
+                    spdlog::warn("[IntegrityCheckBypass] Heartbeat candidates lost, restarting scan");
+                }
+            }
+        }
+    }
+
 }
 
 void IntegrityCheckBypass::remove_stack_destroyer() {
@@ -2045,7 +2279,7 @@ BOOL WINAPI IntegrityCheckBypass::virtual_protect_hook(LPVOID lpAddress, SIZE_T 
 }
 
 void IntegrityCheckBypass::hook_add_vectored_exception_handler() {
-#if TDB_VER >= 73
+    if (sdk::GameIdentity::get().tdb_ver() < 73) return;
     spdlog::info("[IntegrityCheckBypass]: Hooking AddVectoredExceptionHandler...");
 
     s_add_vectored_exception_handler_hook = std::make_unique<FunctionHookMinHook>(AddVectoredExceptionHandler, (uintptr_t)add_vectored_exception_handler_hook);
@@ -2055,7 +2289,6 @@ void IntegrityCheckBypass::hook_add_vectored_exception_handler() {
     }
 
     spdlog::info("[IntegrityCheckBypass]: Hooked AddVectoredExceptionHandler!");
-#endif
 }
 
 PVOID WINAPI IntegrityCheckBypass::add_vectored_exception_handler_hook(ULONG FirstHandler, PVECTORED_EXCEPTION_HANDLER VectoredHandler) {
@@ -2172,48 +2405,34 @@ static utility::ExhaustionResult do_exhaustion_scan_create_file_refs(utility::Ex
 void IntegrityCheckBypass::find_try_hook_via_file_load_win32_create_file(uintptr_t pak_load_func_addr) {
 #if ENABLE_PAK_DIRECTORY_LOAD
     // Find the first call instruction, thats our opening PAK file function
-    const int INSTRUCTION_SEARCH_COUNT = 240;
+    const int INSTRUCTION_SEARCH_COUNT = 520;
 
     uint8_t *open_stream_func_addr = 0;
     uint8_t *search_current = (uint8_t*)pak_load_func_addr;
 
-    for (int i = 0; i < INSTRUCTION_SEARCH_COUNT; i++) {
-        auto instr = utility::decode_one(search_current);
-        if (!instr) {
-            continue;
-        }
+    uintptr_t last_call = 0;
 
-#if defined(RE9) // Super ultra dirty hack (TM) for RE9 v1.0.0.0
-        if (instr->Instruction == ND_INS_CALLNR) {
-            spdlog::info("[IntegrityCheckBypass]: Found call to stream open function at 0x{:X}!", (uintptr_t)search_current);
-
-            if (auto resolved_opt = utility::resolve_displacement((uintptr_t)search_current)) {
-                open_stream_func_addr = (uint8_t*)*resolved_opt;
-                break;
+    // The only clear indication of this function for now is that it is the first call function that checks its boolean result
+    utility::linear_decode(search_current, INSTRUCTION_SEARCH_COUNT, [&](utility::ExhaustionContext& ctx) -> bool {
+        auto &instr = ctx.instrux;
+        if (instr.Instruction == ND_INS_CALLNR) {
+            auto displacement_result = utility::resolve_displacement(ctx.addr);
+            if (displacement_result) {
+                last_call = *displacement_result;
             }
         }
-#else
-        if (instr->Instruction == ND_INS_CALLNR) {
-            // Is next instruction testing if the result is zero/non-zero? If so, this is likely the call that opens the file stream, since it checks if the handle is valid.
-            auto next_instr = utility::decode_one(search_current + instr->Length);
-            if (next_instr && next_instr->Instruction == ND_INS_TEST) {
-                if (next_instr->Operands[0].Type == ND_OP_REG && next_instr->Operands[0].Info.Register.Reg == NDR_RAX
-                    && next_instr->Operands[1].Type == ND_OP_REG && next_instr->Operands[1].Info.Register.Reg == NDR_RAX) {
-                    spdlog::info("[IntegrityCheckBypass]: Found call to stream open function at 0x{:X}!", (uintptr_t)search_current);
- 
-                    if (auto resolved_opt = utility::resolve_displacement((uintptr_t)search_current)) {
-                        open_stream_func_addr = (uint8_t*)*resolved_opt;
-                        break;
-                    }
-                } else {
-                    continue;
-                }
+
+        if (instr.Instruction == ND_INS_TEST) {
+            if (instr.Operands[0].Type == ND_OP_REG && instr.Operands[0].Info.Register.Reg == NDR_RAX
+                && instr.Operands[1].Type == ND_OP_REG && instr.Operands[1].Info.Register.Reg == NDR_RAX) {
+                spdlog::info("[IntegrityCheckBypass]: Found call to stream open function at 0x{:X}!", (uintptr_t)last_call);
+                open_stream_func_addr = (uint8_t*)last_call;
+                return false;
             }
         }
-#endif
 
-        search_current += instr->Length;
-    }
+        return true;
+    });
 
     if (open_stream_func_addr == nullptr) {
         spdlog::error("[IntegrityCheckBypass]: Could not find call to stream open function!");
@@ -2363,57 +2582,12 @@ void IntegrityCheckBypass::directstorage_open_pak_hook_wrappper(safetyhook::Cont
     }
 }
 
-template <typename T>
-T get_register_value(safetyhook::Context& context, int reg) {
-    switch (reg) {
-    case NDR_RAX: return (T)context.rax;
-    case NDR_RCX: return (T)context.rcx;
-    case NDR_RDX: return (T)context.rdx;
-    case NDR_RBX: return (T)context.rbx;
-    case NDR_RSP: return (T)context.rsp;
-    case NDR_RBP: return (T)context.rbp;
-    case NDR_RSI: return (T)context.rsi;
-    case NDR_RDI: return (T)context.rdi;
-    case NDR_R8:  return (T)context.r8;
-    case NDR_R9:  return (T)context.r9;
-    case NDR_R10: return (T)context.r10;
-    case NDR_R11: return (T)context.r11;
-    case NDR_R12: return (T)context.r12;
-    case NDR_R13: return (T)context.r13;
-    case NDR_R14: return (T)context.r14;
-    case NDR_R15: return (T)context.r15;
-    default: return (T)0;
-    }
-}
-
-template <typename T>
-void set_register_value(safetyhook::Context& context, int reg, T value) {
-    switch (reg) {
-    case NDR_RAX: context.rax = (uint64_t)value; break;
-    case NDR_RCX: context.rcx = (uint64_t)value; break;
-    case NDR_RDX: context.rdx = (uint64_t)value; break;
-    case NDR_RBX: context.rbx = (uint64_t)value; break;
-    case NDR_RSP: context.rsp = (uint64_t)value; break;
-    case NDR_RBP: context.rbp = (uint64_t)value; break;
-    case NDR_RSI: context.rsi = (uint64_t)value; break;
-    case NDR_RDI: context.rdi = (uint64_t)value; break;
-    case NDR_R8:  context.r8 = (uint64_t)value; break;
-    case NDR_R9:  context.r9 = (uint64_t)value; break;
-    case NDR_R10: context.r10 = (uint64_t)value; break;
-    case NDR_R11: context.r11 = (uint64_t)value; break;
-    case NDR_R12: context.r12 = (uint64_t)value; break;
-    case NDR_R13: context.r13 = (uint64_t)value; break;
-    case NDR_R14: context.r14 = (uint64_t)value; break;
-    case NDR_R15: context.r15 = (uint64_t)value; break;
-    }
-}
-
 void IntegrityCheckBypass::correct_pak_load_path(safetyhook::Context& context, int register_index) {
     if (!m_load_pak_directory || !m_load_pak_directory->value() || m_custom_pak_in_directory_paths.empty()) {
         return;
     }
 
-    auto path_ptr = get_register_value<wchar_t*>(context, register_index);
+    auto path_ptr = disasm_utils::get_register_value<wchar_t*>(context, register_index);
     if (path_ptr != nullptr) {
         std::wstring_view path_view(path_ptr);
         if (path_view.ends_with(PAK_EXTENSION_NAME_W)) {
@@ -2428,7 +2602,7 @@ void IntegrityCheckBypass::correct_pak_load_path(safetyhook::Context& context, i
                         auto &pak_path = m_custom_pak_in_directory_paths[custom_directory_pak_index];
                         spdlog::info("[IntegrityCheckBypass]: Redirecting load of {} to custom pak at path: {}", utility::narrow(filename_copy), utility::narrow(pak_path));
                     
-                        set_register_value(context, register_index, pak_path.c_str());
+                        disasm_utils::set_register_value(context, register_index, pak_path.c_str());
                     } else {
                         spdlog::error("[IntegrityCheckBypass]: Patch number {} is out of range for PAK directory's PAK! (index {})", patch_num, custom_directory_pak_index);
                     }
@@ -2462,6 +2636,11 @@ void IntegrityCheckBypass::on_config_save(utility::Config& cfg) {
 
 void IntegrityCheckBypass::on_draw_ui() {
 #if ENABLE_PAK_DIRECTORY_LOAD
+    // In the universal build ENABLE_PAK_DIRECTORY_LOAD is always 1 (TDB_VER=84 >= 81),
+    // so we must gate the UI at runtime for games that don't support PAK directory loading.
+    if (sdk::GameIdentity::get().tdb_ver() < 81) {
+        return;
+    }
     if (!ImGui::CollapsingHeader("PAK Directory Loading")) {
         return;
     }
